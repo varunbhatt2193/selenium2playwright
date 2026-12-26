@@ -20,6 +20,7 @@ import json
 import time
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -215,6 +216,32 @@ class WebTests(unittest.TestCase):
         })
         sent = self.fake.runs.calls[0]["input"]
         self.assertEqual(sent["context_text"], {"P.ts": PLAYWRIGHT})
+
+    @patch.object(server, "SUITE_OPEN", True)
+    @patch.object(server, "CREATE_TIMEOUT_SECONDS", 0.05)
+    def test_slow_thread_creation_stops_before_streaming(self):
+        release = threading.Event()
+        finished = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_create():
+            release.wait(2)
+            finished.set()
+            return {"thread_id": THREAD}
+
+        for route, body in [("/api/convert", {"source": SELENIUM, "filename": "P.ts"}),
+                            ("/api/suite/convert", {"tree": {"P.ts": SELENIUM}})]:
+            with self.subTest(route=route):
+                with patch.object(self.fake.threads, "create", slow_create), \
+                        patch("sys.stderr", new_callable=io.StringIO) as log:
+                    got = events(self.client.post(route, json=body))
+                self.assertFalse(finished.is_set(), "The response waited for the blocked SDK call")
+                self.assertEqual(got, [{
+                    "kind": "error",
+                    "message": "The converter is busy right now. Try again in a minute.",
+                }])
+                self.assertIn("threads.create", log.getvalue())
+                self.assertEqual(self.fake.runs.calls, [])
 
     def test_refine_reuses_the_thread_and_sends_the_instruction(self):
         self.client.post("/api/convert", json={

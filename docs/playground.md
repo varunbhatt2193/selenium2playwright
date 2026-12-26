@@ -37,6 +37,11 @@ name. The page reads that stream with `fetch` (EventSource cannot POST) and
 draws the agent trace as it arrives, which is the most interesting thing on the
 page: you watch the reflection loop go round.
 
+For a new conversion, the web server waits up to ten seconds for the graph to
+create a thread. If it times out, the page asks you to try again in a minute.
+Refinements reuse the existing thread. The conversion stream still allows up to
+300 seconds between reads.
+
 The page is five pages (2026-09-08), one HTML file: the server answers every
 unknown path with `index.html`, and a thirty-line router in `ui/web/src/router.tsx`
 reads `location.pathname` and draws the right one — so `/convert` works on a

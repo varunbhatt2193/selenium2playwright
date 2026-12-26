@@ -50,10 +50,12 @@ import sys
 import threading
 import traceback
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -184,6 +186,25 @@ def sse(events: Iterator[dict[str, Any]]) -> StreamingResponse:
     )
 
 
+# The SDK retries connections. Bound the total wait for a thread separately
+# from the 300-second stream timeout, even across those retries.
+CREATE_TIMEOUT_SECONDS = 10.0
+_creators = ThreadPoolExecutor(thread_name_prefix="thread-create")
+
+
+class ThreadCreationTimeout(TimeoutError):
+    pass
+
+
+def create_thread(client) -> str:
+    pending = _creators.submit(client.threads.create)
+    try:
+        return pending.result(timeout=CREATE_TIMEOUT_SECONDS)["thread_id"]
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        pending.cancel()  # Skip queued work. A late result cannot start a conversion.
+        raise ThreadCreationTimeout from exc
+
+
 def failure(exc: Exception) -> dict[str, Any]:
     """Every failure here is somebody else's server, said in a sentence.
 
@@ -194,6 +215,9 @@ def failure(exc: Exception) -> dict[str, Any]:
     it goes to this server's log, which `fly logs` reads, and the page is told
     that something broke rather than being handed the details.
     """
+    if isinstance(exc, ThreadCreationTimeout):
+        print("threads.create timed out", file=sys.stderr)
+        return {"kind": "error", "message": "The converter is busy right now. Try again in a minute."}
     if not pg.recognized(exc):
         traceback.print_exception(exc, file=sys.stderr)
         return {"kind": "error", "message": (
@@ -255,7 +279,7 @@ def convert_events(body: ConvertRequest, visitor: str) -> Iterator[dict[str, Any
     final: dict[str, Any] = {}
     run_id = ""
     try:
-        thread_id = body.thread_id or client.threads.create()["thread_id"]
+        thread_id = body.thread_id or create_thread(client)
         request = pg.payload(body.source, body.filename, context=context,
                              refinement=body.refinement.strip())
         for update in pg.stream(client, thread_id, request):
@@ -423,7 +447,7 @@ def suite_events(body: SuiteRequest, visitor: str) -> Iterator[dict[str, Any]]:
     landed = 0
     final: dict[str, Any] = {}
     try:
-        thread_id = client.threads.create()["thread_id"]
+        thread_id = create_thread(client)
         request = pg.suite_payload(only=only, tree=body.tree)
         context = pg.suite_context(model=body.model, max_attempts=body.attempts, user_id="")
         config = pg.suite_config(waves=len(plan.waves), parallel=body.parallel)
